@@ -2,36 +2,31 @@
 
 # ==========================================================
 # vps-init-all.sh
-# 目标：新 VPS 初始化
+# 新 VPS 初始化脚本
+#
 # 流程：
 # 1. 系统升级 + 安装基础工具
 # 2. chrony 时间同步
 # 2.5 自动检查并配置 swap
 # 3. 创建 yaho 用户 + sudo 免密
 # 4. 按原流程在 VPS 上生成 SSH 密钥
-# 5. 修改 SSH：端口 1785 / 禁止密码登录 / 禁止 root 登录 / 仅允许 yaho
+# 5. 检测并修复 SSH 密钥登录配置，然后修改 SSH
 # 6. 安装 Docker
 # 7. 部署 DPanel：127.0.0.1:8807
-# 8. 下载并安装你的 Caddy 管理脚本 vc，并启动交互式菜单
+# 8. 下载并安装 Caddy 管理脚本 vc，并启动交互式菜单
 #
-# 说明：
-# - 本脚本尽量保持你原来的流程，不额外改功能。
-# - 我认为可能有风险或可优化的地方，只用注释标记。
-# - 建议只在全新 Debian / Ubuntu VPS 上执行。
+# 建议只在全新 Debian / Ubuntu VPS 上执行。
 # ==========================================================
 
 set -e
 
-# --- 检查 root 权限 ---
 if [ "$(id -u)" -ne 0 ]; then
     echo "错误：请使用 root 用户执行此脚本。"
     exit 1
 fi
 
-# 避免 apt/upgrade 过程中出现交互弹窗导致脚本卡住。
 export DEBIAN_FRONTEND=noninteractive
 
-# 你的 Caddy 管理脚本，使用固定 gist 版本，避免 main/latest 被意外修改影响新 VPS 初始化。
 CADDY_HELPER_URL="https://gist.githubusercontent.com/vhdapc/59afaa495af10238aebc8b69f72e0e1f/raw/02bfc9a12b491c141409d5006bec80c776d0d56e/caddy.sh"
 
 setup_swap_auto() {
@@ -39,14 +34,12 @@ setup_swap_auto() {
     echo "=== 2.5 自动检查并配置虚拟内存 Swap ==="
     echo ""
 
-    # 已存在活动 swap，则不处理。
     if swapon --show --noheadings | grep -q .; then
         echo "检测到系统已经存在活动 swap，跳过创建。"
         swapon --show
         return 0
     fi
 
-    # 如果 /swapfile 已存在但未启用，保守跳过，避免误覆盖。
     if [ -f /swapfile ]; then
         echo "检测到 /swapfile 已存在，但当前未启用。为避免覆盖旧配置，跳过自动创建。"
         echo "你可以手动检查：ls -lh /swapfile && swapon --show"
@@ -67,7 +60,6 @@ setup_swap_auto() {
     echo "根分区可用空间：${avail_mb} MB"
     echo "根分区文件系统：${fs_type}"
 
-    # 保守处理：只在常见 VPS 文件系统上创建 swapfile。
     case "$fs_type" in
         ext2|ext3|ext4|xfs)
             ;;
@@ -77,7 +69,6 @@ setup_swap_auto() {
             ;;
     esac
 
-    # 根据内存决定目标 swap 大小。
     if [ "$mem_mb" -le 512 ]; then
         swap_mb=1024
     elif [ "$mem_mb" -le 1024 ]; then
@@ -90,7 +81,6 @@ setup_swap_auto() {
         swap_mb=2048
     fi
 
-    # 至少保留 2GB 硬盘空间。
     min_free_after_mb=2048
 
     if [ "$avail_mb" -lt 3072 ]; then
@@ -141,9 +131,9 @@ setup_swap_auto() {
         echo '/swapfile none swap sw 0 0' >> /etc/fstab
     fi
 
-    cat > /etc/sysctl.d/99-vps-swap.conf <<EOF
+    cat > /etc/sysctl.d/99-vps-swap.conf <<EOF_SYSCTL
 vm.swappiness=10
-EOF
+EOF_SYSCTL
 
     sysctl --system >/dev/null || true
 
@@ -152,15 +142,73 @@ EOF
     free -h
 }
 
+ensure_ssh_pubkey_login() {
+    echo ""
+    echo "=== 5. 检测并修复 SSH 密钥登录配置 ==="
+    echo ""
+
+    mkdir -p /etc/ssh/sshd_config.d
+
+    # 只处理可能影响密钥登录的两类配置：
+    # PubkeyAuthentication
+    # AuthorizedKeysFile
+    #
+    # 这里会备份被修改的原文件为 .bak。
+    for conf in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+        [ -f "$conf" ] || continue
+
+        # 跳过我们自己的配置文件。
+        if [ "$conf" = "/etc/ssh/sshd_config.d/000-vps-init.conf" ]; then
+            continue
+        fi
+
+        sed -i.bak -E \
+            -e 's/^[[:space:]]*PubkeyAuthentication[[:space:]]+.*/# vps-init disabled: &/' \
+            -e 's/^[[:space:]]*AuthorizedKeysFile[[:space:]]+.*/# vps-init disabled: &/' \
+            "$conf"
+    done
+
+    # 使用 000 前缀，让它在 sshd_config.d 中尽量优先生效。
+    cat > /etc/ssh/sshd_config.d/000-vps-init.conf <<EOF_SSH
+Port 1785
+PubkeyAuthentication yes
+AuthorizedKeysFile .ssh/authorized_keys
+PasswordAuthentication no
+PermitRootLogin no
+AllowUsers yaho
+EOF_SSH
+
+    # 删除旧版脚本留下的配置，避免混淆。
+    rm -f /etc/ssh/sshd_config.d/99-custom-ssh.conf
+
+    /usr/sbin/sshd -t
+
+    echo "当前 SSH 最终生效配置："
+    /usr/sbin/sshd -T | grep -E '^(port|pubkeyauthentication|authorizedkeysfile|passwordauthentication|permitrootlogin|allowusers)' || true
+
+    local pubkey_status
+    pubkey_status=$(/usr/sbin/sshd -T | awk '$1=="pubkeyauthentication" {print $2; exit}')
+
+    if [ "$pubkey_status" != "yes" ]; then
+        echo "错误：PubkeyAuthentication 最终生效值不是 yes。为防止锁死，停止脚本。"
+        exit 1
+    fi
+
+    if ! /usr/sbin/sshd -T | grep -qE '^authorizedkeysfile .*\.ssh/authorized_keys'; then
+        echo "错误：AuthorizedKeysFile 没有包含 .ssh/authorized_keys。为防止锁死，停止脚本。"
+        exit 1
+    fi
+
+    systemctl restart sshd 2>/dev/null || systemctl restart ssh
+
+    echo "SSH 密钥登录配置已确认开启。"
+}
+
 echo ""
 echo "=========================================================="
 echo "  VPS 初始化脚本开始"
 echo "=========================================================="
 echo ""
-
-# ==========================================================
-# 1. 系统升级 + 安装基础工具
-# ==========================================================
 
 echo ""
 echo "=== 1. 系统升级 + 安装基础工具 ==="
@@ -169,13 +217,8 @@ echo ""
 apt update -y && apt upgrade -y
 
 # 按你截图里的基础组件安装。
-# 注：net-tools 属于较老工具包，但这里按你的原始习惯保留。
-# 注：gnupg 用于后续 Caddy 官方源安装时执行 gpg --dearmor。
+# gnupg 用于后续 Caddy 官方源安装时执行 gpg --dearmor。
 apt install -y sudo vim curl wget chrony git htop net-tools lsof unzip tar ca-certificates gnupg
-
-# ==========================================================
-# 2. chrony 时间同步
-# ==========================================================
 
 echo ""
 echo "=== 2. 启用 chrony 时间同步 ==="
@@ -185,21 +228,12 @@ sudo systemctl enable --now chrony
 sudo chronyc -a makestep
 chronyc tracking
 
-# ==========================================================
-# 2.5 自动配置 swap
-# ==========================================================
-
 setup_swap_auto
-
-# ==========================================================
-# 3. 创建新用户并加入 sudo 组
-# ==========================================================
 
 echo ""
 echo "=== 3. 创建 yaho 用户并配置 sudo 免密 ==="
 echo ""
 
-# 注：如果 yaho 已存在，跳过创建，方便脚本重复执行。
 if id "yaho" >/dev/null 2>&1; then
     echo "用户 yaho 已存在，跳过 useradd。"
 else
@@ -208,14 +242,9 @@ fi
 
 usermod -aG sudo yaho
 
-# 注：NOPASSWD:ALL 方便个人 VPS 管理，但 yaho 被拿下就等同 root。
-# 这里按你的原始流程保留。
+# NOPASSWD:ALL 方便个人 VPS 管理，但 yaho 被拿下就等同 root。
 echo "yaho ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/yaho
 chmod 0440 /etc/sudoers.d/yaho
-
-# ==========================================================
-# 4. 生成 SSH 密钥
-# ==========================================================
 
 echo ""
 echo "=== 4. 按原流程在 VPS 上生成 SSH 密钥 ==="
@@ -223,9 +252,8 @@ echo ""
 
 mkdir -p /home/yaho/.ssh
 
-# 注：这里按你的原始流程在 VPS 上生成 RSA 2048 密钥。
+# 这里按你的原始流程在 VPS 上生成 RSA 2048 密钥。
 # 你后续会自己下载私钥并删除 VPS 上的 id_rsa。
-# 如果重复执行脚本且密钥已存在，这里跳过，避免覆盖旧密钥。
 if [ ! -f /home/yaho/.ssh/id_rsa ]; then
     ssh-keygen -t rsa -b 2048 -C "vhdapc@outlook.com" -f /home/yaho/.ssh/id_rsa -N ""
 else
@@ -233,6 +261,7 @@ else
 fi
 
 cat /home/yaho/.ssh/id_rsa.pub >> /home/yaho/.ssh/authorized_keys
+chmod 755 /home/yaho
 chmod 700 /home/yaho/.ssh
 chmod 600 /home/yaho/.ssh/authorized_keys
 chown -R yaho:yaho /home/yaho/.ssh
@@ -257,50 +286,21 @@ echo ""
 
 read -r -p "确认已经保存 SSH 私钥后，按 Enter 继续配置 SSH..."
 
-# ==========================================================
-# 5. 配置 SSH
-# ==========================================================
+ensure_ssh_pubkey_login
 
 echo ""
-echo "=== 5. 配置 SSH：端口 1785 / 禁止密码 / 禁止 root / 仅允许 yaho ==="
-echo ""
-
-mkdir -p /etc/ssh/sshd_config.d
-
-cat <<EOF > /etc/ssh/sshd_config.d/99-custom-ssh.conf
-Port 1785
-PasswordAuthentication no
-PermitRootLogin no
-AllowUsers yaho
-EOF
-
-# 注：你截图里是 restart sshd。
-# 这里不改变 SSH 配置内容，只增加语法校验，并兼容 Debian/Ubuntu 常见的 ssh/sshd 服务名差异。
-sudo /usr/sbin/sshd -t
-sudo systemctl restart sshd 2>/dev/null || sudo systemctl restart ssh
-
-echo ""
-echo "SSH 配置已写入：/etc/ssh/sshd_config.d/99-custom-ssh.conf"
+echo "SSH 配置已写入：/etc/ssh/sshd_config.d/000-vps-init.conf"
 echo "请不要关闭当前 SSH 窗口。后面完成后建议另开终端测试："
 echo "ssh -i ./yaho_vps_id_rsa -p 1785 yaho@你的VPS_IP"
-
-# ==========================================================
-# 6. 安装 Docker
-# ==========================================================
 
 echo ""
 echo "=== 6. 安装 Docker ==="
 echo ""
 
-# 注：这是你原来的 Docker 安装方式。
-# 风险点：远程脚本直接执行；个人 VPS 可接受，但不适合严格生产环境。
+# 这是你原来的 Docker 安装方式。
 bash <(curl -sL 'https://get.docker.com')
 
 docker compose version
-
-# ==========================================================
-# 7. 安装 DPanel 面板
-# ==========================================================
 
 echo ""
 echo "=== 7. 部署 DPanel 面板：127.0.0.1:8807 ==="
@@ -309,15 +309,14 @@ echo ""
 mkdir -p /root/dpanel
 cd /root/dpanel
 
-cat > docker-compose.yaml <<EOF
+cat > docker-compose.yaml <<EOF_COMPOSE
 services:
   dpanel:
     image: dpanel/dpanel:lite
     container_name: dpanel
     restart: always
     ports:
-      # 【注意】暂时只允许本机访问，后续通过 Caddy 反代访问。
-      # 如果你确实需要公网直连，可改成 "8807:8080"，但不建议。
+      # 【注意】只允许本机访问，后续通过 Caddy 反代访问。
       - "127.0.0.1:8807:8080"
     environment:
       - APP_NAME=dpanel
@@ -332,21 +331,14 @@ services:
       options:
         max-size: "5m"
         max-file: "10"
-EOF
+EOF_COMPOSE
 
 docker compose up -d
-
-# ==========================================================
-# 8. 安装你的 Caddy 管理脚本 vc
-# ==========================================================
 
 echo ""
 echo "=== 8. 安装 Caddy 管理脚本 vc ==="
 echo ""
 
-# 这里按照你原始习惯，将 caddy.sh 下载为 /usr/local/bin/vc。
-# 注：vc 脚本会自动检查依赖、安装 Caddy、配置 UFW，并进入交互式菜单。
-# 注：它会要求输入 Cloudflare 中已经设置好的 IPv4/IPv6 基础域名和 Let's Encrypt 邮箱。
 curl -fsSL "${CADDY_HELPER_URL}" -o /usr/local/bin/vc
 chmod +x /usr/local/bin/vc
 
@@ -367,10 +359,6 @@ echo ""
 read -r -p "按 Enter 启动 vc 菜单..."
 
 vc
-
-# ==========================================================
-# 9. 结束提示
-# ==========================================================
 
 echo ""
 echo "=========================================================="
