@@ -7,6 +7,7 @@
 - 系统升级
 - 安装基础工具
 - 启用 chrony
+- 自动检查并配置 swap
 - 创建 `yaho` 用户
 - 配置 sudo 免密
 - 在 VPS 上生成 SSH 密钥
@@ -22,7 +23,7 @@
 推荐使用固定版本分支：
 
 ```bash
-apt update && apt install -y curl ca-certificates && bash <(curl -fsSL https://raw.githubusercontent.com/vhdapc/new-vps-init/v1.0/vps-init-all.sh)
+apt update && apt install -y curl ca-certificates && bash <(curl -fsSL https://raw.githubusercontent.com/vhdapc/new-vps-init/v1.1/vps-init-all.sh)
 ```
 
 也可以使用 main：
@@ -38,6 +39,31 @@ curl -fsSL https://raw.githubusercontent.com/vhdapc/new-vps-init/main/vps-init-a
 ```
 
 原因是脚本中包含 `read` 交互，`curl | bash` 可能导致交互输入异常。
+
+## Swap 策略
+
+脚本会自动检查系统是否已有活动 swap。
+
+- 如果已有 swap：跳过，不做修改。
+- 如果没有 swap：根据内存和硬盘剩余空间自动创建 `/swapfile`。
+- 如果硬盘空间不足：跳过，避免占用过多硬盘。
+- 如果 VPS 虚拟化环境不允许 `swapon`：跳过，不中断后续流程。
+
+默认策略：
+
+| 内存 | swap |
+|---|---|
+| ≤ 512MB | 1GB |
+| 512MB - 1GB | 2GB |
+| 1GB - 2GB | 2GB |
+| 2GB - 4GB | 2GB |
+| ≥ 4GB | 2GB |
+
+脚本会设置：
+
+```bash
+vm.swappiness=10
+```
 
 ## SSH 私钥下载
 
