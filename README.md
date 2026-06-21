@@ -11,7 +11,10 @@
 - 创建 `yaho` 用户
 - 配置 sudo 免密
 - 在 VPS 上生成 SSH 密钥
+- 检测并修复 SSH 密钥登录配置
 - 修改 SSH 端口为 `1785`
+- 确认 `PubkeyAuthentication yes` 生效
+- 确认 `AuthorizedKeysFile .ssh/authorized_keys` 生效
 - 禁止 root 登录
 - 禁止密码登录
 - 安装 Docker
@@ -23,7 +26,7 @@
 推荐使用固定版本分支：
 
 ```bash
-apt update && apt install -y curl ca-certificates && bash <(curl -fsSL https://raw.githubusercontent.com/vhdapc/new-vps-init/v1.1/vps-init-all.sh)
+apt update && apt install -y curl ca-certificates && bash <(curl -fsSL https://raw.githubusercontent.com/vhdapc/new-vps-init/v1.2/vps-init-all.sh)
 ```
 
 也可以使用 main：
@@ -64,6 +67,39 @@ curl -fsSL https://raw.githubusercontent.com/vhdapc/new-vps-init/main/vps-init-a
 ```bash
 vm.swappiness=10
 ```
+
+## SSH 密钥登录修复
+
+脚本会检测并修复可能导致密钥登录失败的配置：
+
+- `PubkeyAuthentication no`
+- 异常的 `AuthorizedKeysFile`
+
+脚本会把冲突项注释掉，并写入：
+
+```text
+/etc/ssh/sshd_config.d/000-vps-init.conf
+```
+
+核心配置：
+
+```text
+Port 1785
+PubkeyAuthentication yes
+AuthorizedKeysFile .ssh/authorized_keys
+PasswordAuthentication no
+PermitRootLogin no
+AllowUsers yaho
+```
+
+写入后会执行：
+
+```bash
+/usr/sbin/sshd -t
+/usr/sbin/sshd -T
+```
+
+如果最终生效配置里没有启用密钥登录，脚本会停止，避免把自己锁死。
 
 ## SSH 私钥下载
 
