@@ -6,6 +6,7 @@
 # 流程：
 # 1. 系统升级 + 安装基础工具
 # 2. chrony 时间同步
+# 2.5 自动检查并配置 swap
 # 3. 创建 yaho 用户 + sudo 免密
 # 4. 按原流程在 VPS 上生成 SSH 密钥
 # 5. 修改 SSH：端口 1785 / 禁止密码登录 / 禁止 root 登录 / 仅允许 yaho
@@ -32,6 +33,124 @@ export DEBIAN_FRONTEND=noninteractive
 
 # 你的 Caddy 管理脚本，使用固定 gist 版本，避免 main/latest 被意外修改影响新 VPS 初始化。
 CADDY_HELPER_URL="https://gist.githubusercontent.com/vhdapc/59afaa495af10238aebc8b69f72e0e1f/raw/02bfc9a12b491c141409d5006bec80c776d0d56e/caddy.sh"
+
+setup_swap_auto() {
+    echo ""
+    echo "=== 2.5 自动检查并配置虚拟内存 Swap ==="
+    echo ""
+
+    # 已存在活动 swap，则不处理。
+    if swapon --show --noheadings | grep -q .; then
+        echo "检测到系统已经存在活动 swap，跳过创建。"
+        swapon --show
+        return 0
+    fi
+
+    # 如果 /swapfile 已存在但未启用，保守跳过，避免误覆盖。
+    if [ -f /swapfile ]; then
+        echo "检测到 /swapfile 已存在，但当前未启用。为避免覆盖旧配置，跳过自动创建。"
+        echo "你可以手动检查：ls -lh /swapfile && swapon --show"
+        return 0
+    fi
+
+    local mem_mb
+    local avail_mb
+    local swap_mb
+    local min_free_after_mb
+    local fs_type
+
+    mem_mb=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
+    avail_mb=$(df -Pm / | awk 'NR==2 {print $4}')
+    fs_type=$(findmnt -no FSTYPE /)
+
+    echo "当前内存：${mem_mb} MB"
+    echo "根分区可用空间：${avail_mb} MB"
+    echo "根分区文件系统：${fs_type}"
+
+    # 保守处理：只在常见 VPS 文件系统上创建 swapfile。
+    case "$fs_type" in
+        ext2|ext3|ext4|xfs)
+            ;;
+        *)
+            echo "当前文件系统 ${fs_type} 未纳入自动 swapfile 创建范围，跳过。"
+            return 0
+            ;;
+    esac
+
+    # 根据内存决定目标 swap 大小。
+    if [ "$mem_mb" -le 512 ]; then
+        swap_mb=1024
+    elif [ "$mem_mb" -le 1024 ]; then
+        swap_mb=2048
+    elif [ "$mem_mb" -le 2048 ]; then
+        swap_mb=2048
+    elif [ "$mem_mb" -le 4096 ]; then
+        swap_mb=2048
+    else
+        swap_mb=2048
+    fi
+
+    # 至少保留 2GB 硬盘空间。
+    min_free_after_mb=2048
+
+    if [ "$avail_mb" -lt 3072 ]; then
+        echo "根分区可用空间小于 3GB，跳过 swap 创建，避免占用过多硬盘。"
+        return 0
+    fi
+
+    if [ "$avail_mb" -lt $((swap_mb + min_free_after_mb)) ]; then
+        local adjusted_mb
+        adjusted_mb=$((avail_mb - min_free_after_mb))
+        adjusted_mb=$((adjusted_mb / 512 * 512))
+
+        if [ "$adjusted_mb" -lt 512 ]; then
+            echo "剩余空间不足以安全创建 swap，跳过。"
+            return 0
+        fi
+
+        echo "硬盘空间不足以创建目标 swap，自动调整为 ${adjusted_mb} MB。"
+        swap_mb="$adjusted_mb"
+    fi
+
+    echo "准备创建 swapfile：${swap_mb} MB"
+
+    if ! fallocate -l "${swap_mb}M" /swapfile 2>/dev/null; then
+        echo "fallocate 不可用，改用 dd 创建 swapfile..."
+        if ! dd if=/dev/zero of=/swapfile bs=1M count="$swap_mb" status=progress; then
+            echo "swapfile 创建失败，跳过 swap 配置。"
+            rm -f /swapfile
+            return 0
+        fi
+    fi
+
+    chmod 600 /swapfile
+
+    if ! mkswap /swapfile; then
+        echo "mkswap 失败，删除 /swapfile 并跳过。"
+        rm -f /swapfile
+        return 0
+    fi
+
+    if ! swapon /swapfile; then
+        echo "swapon 失败，可能是 VPS 虚拟化环境不允许 swap，删除 /swapfile 并跳过。"
+        rm -f /swapfile
+        return 0
+    fi
+
+    if ! grep -qE '^\s*/swapfile\s+' /etc/fstab; then
+        echo '/swapfile none swap sw 0 0' >> /etc/fstab
+    fi
+
+    cat > /etc/sysctl.d/99-vps-swap.conf <<EOF
+vm.swappiness=10
+EOF
+
+    sysctl --system >/dev/null || true
+
+    echo "Swap 配置完成："
+    swapon --show
+    free -h
+}
 
 echo ""
 echo "=========================================================="
@@ -65,6 +184,12 @@ echo ""
 sudo systemctl enable --now chrony
 sudo chronyc -a makestep
 chronyc tracking
+
+# ==========================================================
+# 2.5 自动配置 swap
+# ==========================================================
+
+setup_swap_auto
 
 # ==========================================================
 # 3. 创建新用户并加入 sudo 组
